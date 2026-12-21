@@ -17,6 +17,8 @@ skip-check:
   - CKV_AWS_103  # ALB TLS 1.2: no HTTPS listener in the demo (see above).
   - CKV_AWS_91   # ALB access logging: would need a dedicated S3 log bucket; out of scope for the demo.
   - CKV_AWS_260  # SG ingress 0.0.0.0/0 :80: a public web ALB legitimately serves the internet on port 80.
+  - CKV2_AWS_20  # ALB HTTP->HTTPS redirect: demo serves HTTP only (no domain + ACM cert); production adds HTTPS:443 + redirect.
+  - CKV_AWS_378  # Target group HTTP: demo serves HTTP end-to-end; production terminates TLS at the ALB.
 
   # --- Logging / encryption trade-offs ---
   - CKV_AWS_158  # CloudWatch Logs KMS CMK: default encryption used to keep the demo single-key.
