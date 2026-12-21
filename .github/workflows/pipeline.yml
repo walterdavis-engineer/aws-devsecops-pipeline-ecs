@@ -1,0 +1,157 @@
+name: DevSecOps Pipeline (ECS Fargate)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+  id-token: write        # AWS OIDC federation (no stored keys)
+  security-events: write # upload SARIF to the Security tab
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPO: copious-devsecops-ecs
+  ECS_CLUSTER: copious-devsecops-ecs
+  ECS_SERVICE: copious-devsecops-ecs
+  ECS_TASK_FAMILY: copious-devsecops-ecs
+  CONTAINER_NAME: app
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # SHIFT-LEFT SECURITY GATES (every push & PR, in parallel)
+  # ---------------------------------------------------------------------------
+  secret-scan:
+    name: 1 · Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  sast:
+    name: 2 · SAST (Semgrep)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install semgrep==1.90.0 "setuptools<81"  # setuptools<81 still ships pkg_resources (removed in 81+), which semgrep's deps import
+      - run: semgrep scan --config p/default --config p/python --error --metrics=off --sarif-output=semgrep.sarif app/  # SAST on app code; Checkov owns the IaC
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+        continue-on-error: true
+
+  dependency-scan:
+    name: 3 · Dependency Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Trivy
+        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+      - name: Trivy filesystem scan (blocks on HIGH/CRITICAL, fixable only)
+        run: trivy fs --severity HIGH,CRITICAL --exit-code 1 --ignore-unfixed .
+
+  iac-scan:
+    name: 4 · IaC Scan (Checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install checkov==3.2.334
+      - run: checkov --config-file .checkov.yaml
+
+  test:
+    name: 5 · Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r app/requirements.txt pytest
+      - run: pytest -q
+        working-directory: app
+
+  # ---------------------------------------------------------------------------
+  # BUILD → SCAN IMAGE → PUSH → DEPLOY TO ECS (push to main only)
+  # ---------------------------------------------------------------------------
+  build-scan-deploy:
+    name: 6 · Build, Scan Image & Deploy (ECS)
+    needs: [secret-scan, sast, dependency-scan, iac-scan, test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC — no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build image
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker build \
+            -t "$REGISTRY/$ECR_REPO:${{ github.sha }}" \
+            -t "$REGISTRY/$ECR_REPO:latest" .
+
+      - name: Install Trivy
+        run: curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+      - name: Scan image for CVEs (Trivy — blocks on HIGH/CRITICAL)
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: trivy image --severity HIGH,CRITICAL --exit-code 1 --ignore-unfixed "$REGISTRY/$ECR_REPO:${{ github.sha }}"
+
+      - name: Push image to ECR
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          docker push "$REGISTRY/$ECR_REPO:${{ github.sha }}"
+          docker push "$REGISTRY/$ECR_REPO:latest"
+
+      - name: Register new task definition & roll the service
+        env:
+          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        run: |
+          IMAGE="$REGISTRY/$ECR_REPO:${{ github.sha }}"
+
+          # Take the current task def, swap in the new image, strip read-only fields.
+          aws ecs describe-task-definition --task-definition "$ECS_TASK_FAMILY" \
+            --query 'taskDefinition' --output json > current.json
+
+          jq --arg IMG "$IMAGE" '
+            .containerDefinitions[0].image = $IMG
+            | {family, taskRoleArn, executionRoleArn, networkMode, containerDefinitions,
+               requiresCompatibilities, cpu, memory, runtimePlatform, volumes}
+          ' current.json > new.json
+
+          NEW_ARN=$(aws ecs register-task-definition \
+            --cli-input-json file://new.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "Registered $NEW_ARN"
+
+          aws ecs update-service \
+            --cluster "$ECS_CLUSTER" \
+            --service "$ECS_SERVICE" \
+            --task-definition "$NEW_ARN"
+
+          echo "Waiting for the service to stabilize..."
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE"
+          echo "Deploy complete."

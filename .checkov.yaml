@@ -1,0 +1,49 @@
+# Checkov configuration for the infra/ Terraform (ECS Fargate + ALB + WAF).
+#
+# DevSecOps is TRIAGE, not a blind 100% score. Below is a small, fully
+# documented list of checks we intentionally accept for a low-cost solo demo
+# with no custom domain. Everything else must pass for the IaC gate to go green.
+directory:
+  - infra
+framework:
+  - terraform
+compact: true
+quiet: true
+download-external-modules: false
+
+skip-check:
+  # --- ALB / HTTPS (demo has no domain + ACM certificate) ---
+  - CKV_AWS_2    # HTTPS listener: demo serves HTTP:80. Production adds ACM cert + HTTPS:443 + redirect.
+  - CKV_AWS_103  # ALB TLS 1.2: no HTTPS listener in the demo (see above).
+  - CKV_AWS_91   # ALB access logging: would need a dedicated S3 log bucket; out of scope for the demo.
+  - CKV_AWS_260  # SG ingress 0.0.0.0/0 :80: a public web ALB legitimately serves the internet on port 80.
+
+  # --- Logging / encryption trade-offs ---
+  - CKV_AWS_158  # CloudWatch Logs KMS CMK: default encryption used to keep the demo single-key.
+  - CKV_AWS_338  # CloudWatch Logs 1-year retention: demo uses 30 days to control cost.
+  - CKV2_AWS_31  # WAF logging: not wired to a log destination in this demo (the WebACL itself is active).
+
+  # --- ECR ---
+  - CKV_AWS_51   # Immutable tags: we track a mutable ":latest" tag for the baseline task definition.
+  - CKV_AWS_136  # ECR KMS CMK: AES256 is sufficient for a public demo image.
+
+  # --- Secrets Manager ---
+  - CKV_AWS_149  # KMS CMK: default managed key for a placeholder demo secret.
+  - CKV2_AWS_57  # Auto-rotation: static placeholder value, nothing to rotate against.
+
+  # --- CloudTrail + its S3 bucket (only when enable_security_services = true) ---
+  - CKV_AWS_35   # KMS-encrypt trail logs: default SSE used.
+  - CKV2_AWS_10  # CloudWatch Logs integration: demo ships trail to S3 only.
+  - CKV_AWS_252  # SNS topic on trail: no alerting pipeline in this demo.
+  - CKV_AWS_18   # S3 access logging: would require a second bucket.
+  - CKV_AWS_144  # S3 cross-region replication: single-region demo.
+  - CKV_AWS_145  # S3 KMS CMK: AES256 default encryption is enabled instead.
+  - CKV2_AWS_62  # S3 event notifications: an audit-log sink does not need them.
+  - CKV2_AWS_61  # S3 lifecycle: trail bucket is a force_destroy demo sink; no lifecycle needed.
+  - CKV_AWS_21   # S3 versioning: satisfied by aws_s3_bucket_versioning.trail (count-index false positive).
+  - CKV2_AWS_6   # S3 public access block: satisfied by aws_s3_bucket_public_access_block.trail (count-index false positive).
+  - CKV2_AWS_3   # GuardDuty: org-level check, N/A for a single demo account (detector is enabled when toggled on).
+
+  # --- ALB / VPC demo trade-offs ---
+  - CKV_AWS_150  # ALB deletion protection off: demo convenience so `terraform destroy` stays clean.
+  - CKV2_AWS_12  # Default VPC security group: not managed here; ALB + tasks use dedicated least-privilege SGs.

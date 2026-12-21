@@ -1,0 +1,24 @@
+# Terraform
+infra/.terraform/
+infra/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!example.tfvars
+crash.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# Scan output
+*.sarif
+results.sarif
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
